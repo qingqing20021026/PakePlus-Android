@@ -3,6 +3,66 @@ const path = require('path')
 const { execSync } = require('child_process')
 const ppconfig = require('./ppconfig.json')
 
+// 统一权限默认值
+const DEFAULT_PERMS = {
+  internet: true, download: true, location: false, camera: false,
+  microphone: false, photos: false, storage: false, notification: false,
+  contacts: false, calendar: false, bluetooth: false, sensors: false,
+  phone: false, backgroundAudio: false, overlay: false,
+}
+
+// 统一权限 -> AndroidManifest 权限映射
+const PERM_MANIFEST = {
+  location: ['android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION'],
+  camera: ['android.permission.CAMERA'],
+  microphone: ['android.permission.RECORD_AUDIO', 'android.permission.MODIFY_AUDIO_SETTINGS'],
+  photos: ['android.permission.READ_MEDIA_IMAGES'],
+  storage: ['android.permission.READ_EXTERNAL_STORAGE', 'android.permission.READ_MEDIA_VIDEO', 'android.permission.READ_MEDIA_AUDIO'],
+  notification: ['android.permission.POST_NOTIFICATIONS'],
+  contacts: ['android.permission.READ_CONTACTS'],
+  calendar: ['android.permission.READ_CALENDAR', 'android.permission.WRITE_CALENDAR'],
+  bluetooth: ['android.permission.BLUETOOTH_CONNECT'],
+  sensors: ['android.permission.BODY_SENSORS'],
+  overlay: ['android.permission.SYSTEM_ALERT_WINDOW'],
+}
+
+// 合并统一权限；若仓库仍是老的 phone 布尔字段，则做兼容回退
+function resolvePerms(sectionPerm, phone) {
+  const p = Object.assign({}, DEFAULT_PERMS, sectionPerm || {})
+  if (phone) {
+    if (!sectionPerm || !('camera' in sectionPerm)) p.camera = !!phone.camera
+    if (!sectionPerm || !('microphone' in sectionPerm)) p.microphone = !!phone.microphone
+    if (!sectionPerm || !('location' in sectionPerm)) p.location = !!phone.position
+    if (!sectionPerm || !('phone' in sectionPerm)) p.phone = !!phone.callPhone
+    if (!sectionPerm || !('download' in sectionPerm)) p.download = phone.download !== false
+    if (!sectionPerm || !('backgroundAudio' in sectionPerm)) p.backgroundAudio = !!phone.backgroundPlay
+    if (!sectionPerm || !('internet' in sectionPerm)) p.internet = phone.internet !== false
+  }
+  return p
+}
+
+// 按权限开关生成 Manifest uses-permission 块
+function buildPermissionBlock(perms) {
+  const lines = []
+  const push = (name, extra = '') => lines.push(`    <uses-permission android:name="${name}"${extra} />`)
+  push('android.permission.INTERNET')
+  push('android.permission.ACCESS_NETWORK_STATE')
+  push('android.permission.ACCESS_WIFI_STATE')
+  Object.keys(PERM_MANIFEST).forEach((key) => {
+    if (perms[key]) PERM_MANIFEST[key].forEach((name) => {
+      if (name === 'android.permission.WRITE_EXTERNAL_STORAGE') {
+        push(name, ' android:maxSdkVersion="28"')
+      } else {
+        push(name)
+      }
+    })
+  })
+  if (perms.storage) push('android.permission.WRITE_EXTERNAL_STORAGE', ' android:maxSdkVersion="28"')
+  // WebView 媒体采集桥接所需，保留
+  push('android.webkit.PermissionRequest')
+  return lines.join('\n')
+}
+
 function generateAdaptiveIcons(input, output) {
     const densities = {
         'mipmap-mdpi': 48,
@@ -328,11 +388,9 @@ const initWebEnv = async (
     launchImage,
     screenOn,
     clearCache,
-    callPhone,
-    download,
-    internet,
-    position,
-    startMethod
+    startMethod,
+    perms,
+    externalLink
 ) => {
     const assetsPath = path.join(__dirname, '../app/src/main/assets')
     const appJsonPath = path.join(assetsPath, 'app.json')
@@ -364,30 +422,16 @@ const initWebEnv = async (
     } else {
         appJsonObj.clearCache = false
     }
-    // set callPhone
-    if (callPhone) {
-        appJsonObj.callPhone = true
-    } else {
-        appJsonObj.callPhone = false
-    }
-    // set download
-    if (download) {
-        appJsonObj.download = true
-    } else {
-        appJsonObj.download = false
-    }
-    // set internet
-    if (internet) {
-        appJsonObj.internet = true
-    } else {
-        appJsonObj.internet = false
-    }
-    // set position
-    if (position) {
-        appJsonObj.position = true
-    } else {
-        appJsonObj.position = false
-    }
+    // 统一权限写入 app.json（供原生层 / 后续逻辑读取）
+    appJsonObj.camera = !!perms.camera
+    appJsonObj.microphone = !!perms.microphone
+    appJsonObj.gallery = !!perms.photos
+    appJsonObj.download = !!perms.download
+    appJsonObj.upload = !!perms.storage
+    appJsonObj.callPhone = !!perms.phone
+    appJsonObj.position = !!perms.location
+    appJsonObj.internet = perms.internet !== false
+    appJsonObj.browser = externalLink === 'browser'
     // set html
     if (startMethod === 'password' || startMethod === 'oncePwd') {
         appJsonObj.webUrl = 'file:///android_asset/pppwd.html'
@@ -457,12 +501,18 @@ const createKeystore = async () => {
 }
 
 // update manifest.xml
-const updateManifest = async (direction = 'default') => {
+const updateManifest = async (direction = 'default', perms = DEFAULT_PERMS) => {
     const manifestPath = path.join(
         __dirname,
         '../app/src/main/AndroidManifest.xml'
     )
     let content = await fs.readFile(manifestPath, 'utf8')
+
+    // 按权限开关重建 uses-permission 块
+    const permBlock = buildPermissionBlock(perms)
+    content = content.replace(/<uses-permission\b[^>]*\/>\n?/g, '')
+    content = content.replace(/(<uses-feature[\s\S]*?\/>\n)/, `$1\n${permBlock}\n`)
+
     // update screenOrientation
     if (direction === 'default') {
         content = content.replace(
@@ -521,7 +571,12 @@ const main = async () => {
         debug,
         safeArea,
         isHtml,
+        permissions: sectionPerm,
+        externalLink,
     } = ppconfig.android
+
+    const perms = resolvePerms(sectionPerm, ppconfig.phone)
+    console.log('✅ Resolved permissions:', JSON.stringify(perms))
 
     const outPath = path.resolve(output)
     generateAdaptiveIcons(input, outPath)
@@ -576,15 +631,13 @@ const main = async () => {
         launchImage,
         screenOn,
         clearCache,
-        callPhone,
-        download,
-        internet,
-        position,
-        startMethod
+        startMethod,
+        perms,
+        externalLink
     )
 
     // update manifest.xml
-    await updateManifest(direction)
+    await updateManifest(direction, perms)
 
     // success
     console.log('✅ Worker Success')
