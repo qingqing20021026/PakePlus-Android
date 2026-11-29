@@ -27,19 +27,15 @@ jobs:
       - name: Install ImageMagick (icons)
         run: sudo apt-get update && sudo apt-get install -y imagemagick
 
-      - name: Set up pnpm and Node
-        uses: pnpm/action-setup@v4
-        with:
-          version: latest
-      - uses: actions/setup-node@v4
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: pnpm
 
       - name: Install deps and apply config
         run: |
-          pnpm install --no-frozen-lockfile
-          pnpm pp:worker
+          npm install --no-audit --no-fund
+          node scripts/ppworker.cjs
 
       - name: Build debug APK
         run: |
