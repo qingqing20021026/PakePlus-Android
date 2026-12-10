@@ -610,10 +610,11 @@ const main = async () => {
     await fs.remove(outPath)
 
     // update android applicationId
-    await upAppIdVersion(id, version)
+    const safeVersion = String(version || '').trim() || '1.0.0'
+    await upAppIdVersion(id, safeVersion)
 
     // set github env
-    setGithubEnv(name, version, pubBody)
+    setGithubEnv(name, safeVersion, pubBody)
 
     // create keystore
     await createKeystore()
